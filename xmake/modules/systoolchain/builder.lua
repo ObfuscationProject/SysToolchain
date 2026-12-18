@@ -58,7 +58,7 @@ local function _remove_tree(directory)
     end
 end
 
-local function _require_host_tools()
+local function _require_host_tools(graphics)
     assert(os.host() == "linux" or os.host() == "macosx",
         "SysToolchain source builds support Linux and macOS hosts")
     local make = find_tool("gmake") or find_tool("make")
@@ -74,11 +74,128 @@ local function _require_host_tools()
     local make_version = os.iorunv(make.program, {"--version"})
     assert(make_version and make_version:find("GNU Make", 1, true),
         "%s is not GNU Make", make.program)
-    for _, module in ipairs({"glib-2.0", "pixman-1", "sdl2"}) do
+    local modules = {"glib-2.0", "gmodule-2.0", "pixman-1", "sdl2"}
+    if graphics then
+        -- epoxy and virglrenderer are built from pinned sources; these are host
+        -- libraries that must match the host's graphics stack or desktop.
+        table.join2(modules, {"gtk+-3.0", "egl", "gbm", "libdrm", "x11"})
+        local yaml = os.execv(python.program, {"-c", "import yaml"}, {try = true})
+        assert(yaml == 0, "PyYAML is required to build virglrenderer")
+    end
+    for _, module in ipairs(modules) do
         local code = os.execv(pkg_config.program, {"--exists", module}, {try = true})
         assert(code == 0, "%s development files are required to build QEMU", module)
     end
     return {make = make, ninja = ninja, python = python, pkg_config = pkg_config}
+end
+
+-- Meson for epoxy and virglrenderer is the wheel bundled in the checksum-
+-- verified QEMU source, installed offline into a private virtual environment:
+-- the same Meson that QEMU's own configure uses, with no extra download.
+local function _meson(host_tools, qemu_source, build_root)
+    local venv = path.join(build_root, "meson-venv")
+    local meson = path.join(venv, "bin", "meson")
+    if os.isfile(meson) then
+        return meson
+    end
+    local wheels = os.files(path.join(qemu_source, "python", "wheels", "meson-*.whl"))
+    assert(#wheels == 1, "expected exactly one Meson wheel in the QEMU source, found %d", #wheels)
+    os.vrunv(host_tools.python.program, {"-m", "venv", venv})
+    os.vrunv(path.join(venv, "bin", "python3"), {
+        "-m", "pip", "install", "--no-index", "--no-deps", "--disable-pip-version-check", wheels[1]
+    })
+    assert(os.isfile(meson), "Meson was not installed into %s", venv)
+    return meson
+end
+
+local function _meson_project(host_tools, meson, name, source, builddir, prefix, options, jobs, envs)
+    print("[build] configuring %s", name)
+    local argv = {
+        "setup", builddir, source,
+        "--prefix=" .. prefix,
+        "--libdir=lib",
+        "--libexecdir=libexec",
+        "--buildtype=release",
+        "--wrap-mode=nodownload",
+        "-Dstrip=true",
+        "-Ddefault_library=shared"
+    }
+    table.join2(argv, options)
+    os.vrunv(meson, argv, {envs = envs})
+    _ninja_build(host_tools.ninja, {}, jobs, builddir, envs)
+    os.vrunv(meson, {"install", "-C", builddir, "--no-rebuild"}, {envs = envs})
+end
+
+-- Remove headers, link-time symlinks and pkg-config files that only the QEMU
+-- build needed, and virglrenderer's vtest server. The archive carries the
+-- runtime libraries and the Venus render server only.
+local function _remove_dev_files(prefix)
+    for _, entry in ipairs({
+        path.join(prefix, "include", "epoxy"),
+        path.join(prefix, "include", "virgl"),
+        path.join(prefix, "lib", "libepoxy.so"),
+        path.join(prefix, "lib", "libvirglrenderer.so"),
+        path.join(prefix, "lib", "pkgconfig", "epoxy.pc"),
+        path.join(prefix, "lib", "pkgconfig", "virglrenderer.pc"),
+        path.join(prefix, "bin", "virgl_test_server")
+    }) do
+        _remove_tree(entry)
+    end
+    for _, directory in ipairs({path.join(prefix, "include"), path.join(prefix, "lib", "pkgconfig")}) do
+        if os.isdir(directory) and #os.filedirs(path.join(directory, "*")) == 0 then
+            os.rmdir(directory)
+        end
+    end
+end
+
+-- libepoxy and virglrenderer are built from pinned sources and installed
+-- into the prefix next to QEMU. Ubuntu 22.04, the release build host, has
+-- no virglrenderer >= 1.0 and therefore no Venus, and a library linked from
+-- the build host would have to exist in the same version on every consumer.
+-- Both libraries are graphics middleware: epoxy dlopens the host's libGL or
+-- libEGL at run time, and virglrenderer dlopens the host's libvulkan for
+-- Venus. GBM, libdrm, X11 and GTK stay host libraries because they must
+-- match the host's Mesa and desktop. Every bundled ELF file finds the
+-- bundled libraries through an $ORIGIN-relative RUNPATH.
+local function _build_graphics_dependencies(host_tools, sources, target_build_root, prefix, jobs, envs)
+    local deps_build = path.join(target_build_root, "deps")
+    local meson = _meson(host_tools, sources.qemu, target_build_root)
+    local pkgconfig_entries = {path.join(prefix, "lib", "pkgconfig")}
+    local host_pkgconfig = os.getenv("PKG_CONFIG_PATH")
+    if host_pkgconfig and host_pkgconfig ~= "" then
+        table.join2(pkgconfig_entries, path.splitenv(host_pkgconfig))
+    end
+    local graphics_envs = table.copy(envs)
+    graphics_envs.PKG_CONFIG_PATH = path.joinenv(pkgconfig_entries)
+    graphics_envs.LDFLAGS = "-Wl,-rpath,$ORIGIN:$ORIGIN/../lib"
+
+    _meson_project(host_tools, meson, "libepoxy " .. toolchain_config.epoxy_version(),
+        sources.epoxy, path.join(deps_build, "epoxy"), prefix, {
+            "-Ddocs=false",
+            "-Dtests=false",
+            "-Degl=yes",
+            "-Dglx=yes",
+            "-Dx11=true"
+        }, jobs, graphics_envs)
+    -- The render server path is compiled in as <prefix>/libexec. A relocated
+    -- archive must point RENDER_SERVER_EXEC_PATH at its own libexec copy before
+    -- QEMU creates a Venus-enabled renderer (see README.md, "Graphics").
+    _meson_project(host_tools, meson, "virglrenderer " .. toolchain_config.virglrenderer_version(),
+        sources.virglrenderer, path.join(deps_build, "virglrenderer"), prefix, {
+            "-Dplatforms=egl,glx",
+            "-Dvenus=true",
+            "-Dvulkan-dload=true",
+            "-Drender-server-worker=process",
+            "-Dvideo=false",
+            "-Dtests=false",
+            "-Dtracing=none"
+        }, jobs, graphics_envs)
+
+    -- QEMU's emulator and modules find the bundled libraries from bin/ and
+    -- lib/qemu/ respectively.
+    local qemu_envs = table.copy(graphics_envs)
+    qemu_envs.LDFLAGS = "-Wl,-rpath,$ORIGIN/../lib:$ORIGIN/.."
+    return qemu_envs
 end
 
 local function _link_prerequisites(sources)
@@ -131,6 +248,11 @@ local function _reusable_install(target, prefix, expected_manifest)
        not os.isdir(path.join(prefix, "share", "qemu")) then
         return false
     end
+    if toolchain_config.graphics_supported() and
+       (not os.isfile(path.join(prefix, "lib", "libvirglrenderer.so.1")) or
+        not os.isfile(path.join(prefix, "lib", "qemu", "hw-display-virtio-gpu-gl.so"))) then
+        return false
+    end
     for _, library in ipairs({
         path.join(prefix, "lib", "gcc", target.triple, toolchain_config.gcc_version(), "libgcc.a"),
         path.join(prefix, target.triple, "lib", "libstdc++.a"),
@@ -176,7 +298,8 @@ function build(opt)
 
     assert(#prefix > 1 and prefix ~= "/" and not prefix:match("^%a:[/\\]?$"),
         "refusing to use an unsafe installation prefix: %s", prefix)
-    local host_tools = _require_host_tools()
+    local graphics = toolchain_config.graphics_supported()
+    local host_tools = _require_host_tools(graphics)
     local sources = toolchain_source.prepare({cache_dir = source_root, mirror = opt.source_mirror})
     _link_prerequisites(sources)
 
@@ -253,9 +376,20 @@ function build(opt)
         "install-target-libstdc++-v3"
     }, {curdir = gcc_build, envs = envs})
 
-    -- QEMU links the host C library, GLib, Pixman, SDL2 and zlib dynamically.
-    -- A fully static link cannot work with SDL2: distribution SDL2 builds pull
-    -- in audio, udev and Wayland libraries that ship no static archives.
+    local qemu_envs = table.copy(envs)
+    local qemu_graphics = {}
+    if graphics then
+        qemu_envs = _build_graphics_dependencies(host_tools, sources, target_build_root, prefix, jobs, envs)
+        qemu_graphics = {"--enable-gtk", "--enable-opengl", "--enable-virglrenderer"}
+    end
+
+    -- QEMU links the host C library, GLib (with GModule), Pixman and zlib into
+    -- the emulator. The OpenGL helpers, the display backends and the virtio-gpu
+    -- GL devices are loadable modules under lib/qemu, so SDL2, GTK, GBM, epoxy
+    -- and virglrenderer are only loaded when such a display or device is used,
+    -- and a host without them still runs every non-GL machine. A fully static
+    -- link cannot work with SDL2: distribution SDL2 builds pull in audio, udev
+    -- and Wayland libraries that ship no static archives.
     -- --without-default-features keeps the optional feature set, and with it the
     -- runtime library set, independent of which development packages the build
     -- host happens to have installed.
@@ -264,6 +398,7 @@ function build(opt)
     os.vrunv(path.join(sources.qemu, "configure"), {
         "--target-list=" .. target.qemu_target .. "-softmmu",
         "--prefix=" .. prefix,
+        "--libdir=lib",
         "--python=" .. host_tools.python.program,
         "--ninja=" .. host_tools.ninja.program,
         "--without-default-features",
@@ -275,16 +410,20 @@ function build(opt)
         "--disable-tools",
         "--disable-guest-agent",
         "--disable-rust",
-        "--disable-modules",
+        "--enable-modules",
         "--disable-plugins",
         "--disable-download",
         "--enable-sdl",
         "--enable-pixman",
         "--enable-fdt=internal",
-        "--enable-strip"
-    }, {curdir = qemu_build, envs = envs})
-    _ninja_build(host_tools.ninja, {target.qemu_system}, jobs, qemu_build, envs)
-    os.vrunv(host_tools.ninja.program, {"install"}, {curdir = qemu_build, envs = envs})
+        "--enable-strip",
+        table.unpack(qemu_graphics)
+    }, {curdir = qemu_build, envs = qemu_envs})
+    _ninja_build(host_tools.ninja, {target.qemu_system, "modules"}, jobs, qemu_build, qemu_envs)
+    os.vrunv(host_tools.ninja.program, {"install"}, {curdir = qemu_build, envs = qemu_envs})
+    if graphics then
+        _remove_dev_files(prefix)
+    end
 
     -- GCC discovers its builtin and C++ headers from paths relative to its own
     -- executable. Do not recreate the old project-local absolute include links.

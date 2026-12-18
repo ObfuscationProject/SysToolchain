@@ -1,8 +1,10 @@
-local _PROJECT_VERSION = "0.1.0"
+local _PROJECT_VERSION = "0.1.1"
 local _GCC_VERSION = "14.2.0"
 local _BINUTILS_VERSION = "2.42"
 local _QEMU_VERSION = "10.2.0"
 local _DTC_VERSION = "1.6.1"
+local _EPOXY_VERSION = "1.5.10"
+local _VIRGLRENDERER_VERSION = "1.3.0"
 
 local _CANONICAL_ARCHES = {
     "i386",
@@ -130,10 +132,38 @@ local _SOURCES = {
         marker = "libfdt/meson.build",
         sha256 = "65cec529893659a49a89740bb362f507a3b94fc8cd791e76a8d6a2b6f3203473",
         urls = {"https://www.kernel.org/pub/software/utils/dtc/dtc-1.6.1.tar.xz"}
+    },
+    epoxy = {
+        version = _EPOXY_VERSION,
+        filename = "libepoxy-1.5.10.tar.xz",
+        directory = "libepoxy-1.5.10",
+        marker = "src/dispatch_common.c",
+        sha256 = "072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623",
+        urls = {"https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz"}
+    },
+    -- virglrenderer publishes no release tarball; GitLab's tag archive is the
+    -- upstream release asset. A regenerated archive fails the SHA-256 check
+    -- loudly instead of being used.
+    virglrenderer = {
+        version = _VIRGLRENDERER_VERSION,
+        filename = "virglrenderer-1.3.0.tar.gz",
+        directory = "virglrenderer-1.3.0",
+        marker = "src/virglrenderer.h",
+        sha256 = "065bc56e89e6f631f96101cd62eba0748e48eb888b434edc86e89d05395e76f3",
+        urls = {"https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/1.3.0/virglrenderer-1.3.0.tar.gz"}
     }
 }
 
-local _SOURCE_ORDER = {"gcc", "binutils", "gmp", "mpfr", "mpc", "isl", "dtc", "qemu"}
+local _SOURCE_ORDER = {
+    "gcc", "binutils", "gmp", "mpfr", "mpc", "isl", "dtc", "epoxy", "virglrenderer", "qemu"
+}
+
+-- The 3D virtio-gpu stack (libepoxy, virglrenderer and QEMU's OpenGL, GTK
+-- and egl-headless modules) needs EGL, GBM and libdrm and is built on Linux
+-- hosts only. Other hosts keep the SDL-only emulator.
+function graphics_supported(host)
+    return normalize_host(host) == "linux"
+end
 
 local function _copy_array(values)
     local result = {}
@@ -172,6 +202,14 @@ end
 
 function dtc_version()
     return _DTC_VERSION
+end
+
+function epoxy_version()
+    return _EPOXY_VERSION
+end
+
+function virglrenderer_version()
+    return _VIRGLRENDERER_VERSION
 end
 
 function canonical_arches()
@@ -247,7 +285,7 @@ end
 
 function manifest(arch, host, host_arch)
     local target = type(arch) == "table" and arch or resolve(arch)
-    return table.concat({
+    local lines = {
         "format=1",
         "systoolchain=" .. _PROJECT_VERSION,
         "target_arch=" .. target.arch,
@@ -257,13 +295,20 @@ function manifest(arch, host, host_arch)
         "gcc=" .. _GCC_VERSION,
         "binutils=" .. _BINUTILS_VERSION,
         "qemu=" .. _QEMU_VERSION,
-        "dtc=" .. _DTC_VERSION,
+        "dtc=" .. _DTC_VERSION
+    }
+    if graphics_supported(host) then
+        table.insert(lines, "epoxy=" .. _EPOXY_VERSION)
+        table.insert(lines, "virglrenderer=" .. _VIRGLRENDERER_VERSION)
+    end
+    table.join2(lines, {
         "qemu_target=" .. target.qemu_target .. "-softmmu",
         "qemu_system=" .. target.qemu_system,
         "languages=c,c++",
         "multilib=false",
         ""
-    }, "\n")
+    })
+    return table.concat(lines, "\n")
 end
 
 function validate()
