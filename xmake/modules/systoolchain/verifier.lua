@@ -96,17 +96,116 @@ local function _check_cxx_runtime_archives(target, sdkdir)
     end
 end
 
+-- Files that must carry the bundled graphics runtime. QEMU's GL displays and
+-- virtio-gpu GL devices are modules, so the module directory is checked too.
+local _QEMU_RUNTIME_FILES = {
+    path.join("lib", "libepoxy.so.0"),
+    path.join("lib", "libvirglrenderer.so.1"),
+    path.join("libexec", "virgl_render_server"),
+    path.join("lib", "qemu", "hw-display-virtio-gpu-gl.so"),
+    path.join("lib", "qemu", "ui-opengl.so"),
+    path.join("lib", "qemu", "ui-egl-headless.so"),
+    path.join("lib", "qemu", "ui-gtk.so"),
+    path.join("lib", "qemu", "ui-sdl.so")
+}
+
+-- Each plain virtio-gpu device must have its GL variant, and every GL variant
+-- must expose the Venus, blob and host-memory properties.
+local _QEMU_GL_DEVICES = {
+    {plain = "virtio-gpu-pci", gl = "virtio-gpu-gl-pci"},
+    {plain = "virtio-gpu-device", gl = "virtio-gpu-gl-device"},
+    {plain = "virtio-vga", gl = "virtio-vga-gl"}
+}
+
+local function _listed(text, name)
+    return text:find('name "' .. name .. '"', 1, true) ~= nil
+end
+
+local function _qemu_elf_files(sdkdir, target)
+    local files = {path.join(sdkdir, "bin", target.qemu_system),
+                   path.join(sdkdir, "libexec", "virgl_render_server")}
+    table.join2(files, os.files(path.join(sdkdir, "lib", "*.so*")))
+    table.join2(files, os.files(path.join(sdkdir, "lib", "qemu", "*.so")))
+    return files
+end
+
+-- The emulator itself must keep the 0.1.0 runtime set (plus GModule from
+-- GLib's own package): GL, GTK and SDL libraries belong to modules only, so a
+-- consumer that installs nothing new still runs every non-GL machine.
+local _QEMU_EMULATOR_NEEDED = {
+    ["libc.so.6"] = true,
+    ["libm.so.6"] = true,
+    ["libz.so.1"] = true,
+    ["libpixman-1.so.0"] = true,
+    ["libglib-2.0.so.0"] = true,
+    ["libgmodule-2.0.so.0"] = true
+}
+
+-- A relocatable archive may only find its own libraries relative to the
+-- loading object. An absolute RUNPATH would point into the build machine.
+local function _check_dynamic_sections(target, sdkdir)
+    local readelf = _tool(sdkdir, target.triple, "readelf")
+    local emulator = path.join(sdkdir, "bin", target.qemu_system)
+    local checked = 0
+    for _, file in ipairs(_qemu_elf_files(sdkdir, target)) do
+        if os.isfile(file) and not os.islink(file) then
+            local dynamic = os.iorunv(readelf, {"-d", file})
+            for kind, value in dynamic:gmatch("%((R[UN]*PATH)%)%s+Library [rRuUnN]*path: %[([^%]]*)%]") do
+                for entry in value:gmatch("[^:]+") do
+                    assert(entry:startswith("$ORIGIN"),
+                        "%s of %s is not $ORIGIN-relative: %s", kind, file, entry)
+                end
+            end
+            if file == emulator then
+                for library in dynamic:gmatch("%(NEEDED%)%s+Shared library: %[([^%]]+)%]") do
+                    assert(_QEMU_EMULATOR_NEEDED[library],
+                        "%s links %s; GL, GTK and SDL libraries belong to QEMU modules", file, library)
+                end
+            end
+            checked = checked + 1
+        end
+    end
+    assert(checked > 0, "no QEMU ELF files found to check under %s", sdkdir)
+end
+
 local function _check_qemu(target, sdkdir)
     local qemu = path.join(sdkdir, "bin", target.qemu_system)
     assert(os.isfile(qemu), "required QEMU system emulator is missing: %s", qemu)
+    local graphics = toolchain_config.graphics_supported()
+    if graphics then
+        for _, file in ipairs(_QEMU_RUNTIME_FILES) do
+            assert(os.isfile(path.join(sdkdir, file)), "bundled QEMU runtime file is missing: %s", file)
+        end
+        _check_dynamic_sections(target, sdkdir)
+    end
     local version = os.iorunv(qemu, {"--version"})
     assert(version:find("QEMU emulator version " .. toolchain_config.qemu_version(), 1, true),
         "QEMU version mismatch: expected %s", toolchain_config.qemu_version())
     local machines = os.iorunv(qemu, {"-machine", "help"})
     assert(machines and machines:trim() ~= "", "QEMU machine list is empty: %s", qemu)
     local displays = os.iorunv(qemu, {"-display", "help"})
-    assert(displays:find("none", 1, true), "QEMU is missing the headless display backend: %s", qemu)
-    assert(displays:find("sdl", 1, true), "QEMU is missing the SDL display backend: %s", qemu)
+    local required_displays = graphics and {"none", "sdl", "gtk", "egl-headless"} or {"none", "sdl"}
+    for _, display in ipairs(required_displays) do
+        assert(displays:find("\n" .. display .. "\n", 1, true) or displays:find("\n" .. display .. "$"),
+            "QEMU is missing the %s display backend: %s", display, qemu)
+    end
+    if not graphics then
+        return
+    end
+    local devices = os.iorunv(qemu, {"-device", "help"})
+    local gl_devices = 0
+    for _, pair in ipairs(_QEMU_GL_DEVICES) do
+        if _listed(devices, pair.plain) then
+            assert(_listed(devices, pair.gl), "QEMU has %s but not %s: %s", pair.plain, pair.gl, qemu)
+            local properties = os.iorunv(qemu, {"-device", pair.gl .. ",help"})
+            for _, property in ipairs({"venus", "blob", "hostmem"}) do
+                assert(properties:find("\n%s*" .. property .. "="),
+                    "QEMU %s is missing the %s property: %s", pair.gl, property, qemu)
+            end
+            gl_devices = gl_devices + 1
+        end
+    end
+    assert(gl_devices > 0, "QEMU has no virtio-gpu GL device: %s", qemu)
 end
 
 local function _consumer_smoke(target, sdkdir, workdir)

@@ -21,7 +21,78 @@ resulting archives (installed through `SYSTOOLCHAIN_BINARY_MIRROR`).
 - ObfuscationKernel and ObfuscationOS default to the download path
   (`build_from_source = false`); the source build stays the documented fallback.
 
-## 2. 0.2.0: hosted musl toolchains for the userland (needed by OS `feat/musl-primary`)
+## 2. 0.1.1: QEMU with virgl and Venus (needed by Kernel graphics G3–G6)
+
+Kernel `docs/plans/GPU.md` ("SysToolchain QEMU requirement") needs 3D
+virtio-gpu in the pinned QEMU. Branch `feat/qemu-virgl` builds it:
+
+- libepoxy 1.5.10 and virglrenderer 1.3.0 (Venus on, render server in
+  `libexec/`) from SHA-256 pinned sources, built with the Meson wheel inside
+  the QEMU source and bundled in the archive with `$ORIGIN` RUNPATHs. Ubuntu
+  22.04 has no virglrenderer >= 1.0; GBM, libdrm, X11, GTK, libGL/libEGL and
+  libvulkan stay host libraries. Linux hosts only; macOS source builds keep
+  the SDL-only QEMU (untested).
+- QEMU 10.2.0 with `--libdir=lib --enable-modules --enable-gtk
+  --enable-opengl --enable-virglrenderer`: `egl-headless` and `gtk` displays,
+  and `virtio-gpu-gl-device`, `virtio-gpu-gl-pci` (plus `virtio-vga-gl` on
+  i386, x86_64, riscv32 and riscv64) with the `venus`, `blob` and `hostmem`
+  properties on all ten emulators. The emulator binary still needs only libc,
+  libm, zlib, Pixman, GLib and GModule; everything GL is a module.
+- The verifier checks the bundled runtime, `$ORIGIN`-only RUNPATHs, the
+  emulator's NEEDED set, the four displays, and the GL variant of every
+  virtio-gpu device with its properties.
+
+Qualified on 2026-12-18 (ObfuscationEvidence
+`receipts/SysToolchain@d62a70c/feat/qemu-virgl/`, committed locally; d62a70c
+is the build code that was qualified):
+
+- All ten targets built, verified, packaged and re-verified after relocation
+  in `ubuntu:22.04` with the workflow's packages. The host's compiler crashes
+  (GCC internal compiler errors) forced retried attempts; every archive comes
+  from one complete passing attempt.
+- All ten kernel profiles pass `xmake test` on the archives, installed through
+  `SYSTOOLCHAIN_BINARY_MIRROR` with a scratch copy of the recipe and kernel
+  `xmake.lua` requiring 0.1.1.
+- The pinned Debian 6.1 guest on `qemu-system-x86_64 -device
+  virtio-gpu-gl-pci -display gtk,gl=on` under Xvfb (Ubuntu 24.04, Mesa
+  llvmpipe) negotiates virgl: capsets VIRGL and VIRGL2, renderer
+  `LLVMPIPE (LLVM 20.1.2, 256 bits)`. With `venus=on,blob=on,hostmem=256M`
+  it also gets `+resource_blob +host_visible +context_init` and the Venus
+  capset (id 4), and `virgl_render_server` runs.
+- `egl-headless` could not be exercised: neither WSL2 nor the containers have
+  a DRM render node.
+
+Why 0.1.1 and not 0.2.0: the `*-elf` compilers are unchanged and QEMU stays
+10.2.0; the archive only gains libraries and modules, and the existing
+`none`/`sdl` use needs no new runtime package. 0.2.0 stays reserved for the
+musl family below.
+
+Remaining to release:
+
+- Merge, then push the tag `v0.1.1`; the workflow already installs the new
+  build dependencies (`python3-yaml libegl-dev libgbm-dev libdrm-dev
+  libx11-dev libgtk-3-dev`).
+- ObfuscationRepo: add `0.1.1` to the recipe (`add_versions("0.1.1",
+  "v0.1.1")` in both source branches), take the expected `systoolchain=` value
+  from `package:version_str()`, and for 0.1.1 also expect `epoxy=1.5.10`,
+  `virglrenderer=1.3.0` and the `epoxy` and `virglrenderer` license
+  directories. The source-build fallback needs the new `-dev` packages too.
+- ObfuscationKernel and ObfuscationOS: `add_requires("systoolchain 0.1.1")`
+  and CI cache key `systoolchain-0.1.1-...`. Non-GL CI jobs keep their runtime
+  packages (`libglib2.0-0t64 libpixman-1-0 libsdl2-2.0-0`). GL gates add
+  `libegl1 libgl1 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers xvfb`, run
+  `xvfb-run -a qemu-system-... -device virtio-gpu-gl-pci,... -display gtk,gl=on`
+  (hosted runners have no render node, so no `egl-headless`), and set
+  `RENDER_SERVER_EXEC_PATH=<package>/libexec/virgl_render_server` for Venus.
+- Venus needs `virtio-gpu-gl-pci`: QEMU 10.2's virtio-mmio has no shared
+  memory region (`VIRTIO_MMIO_SHM_SEL` unimplemented), so the MMIO
+  `virtio-gpu-gl-device` cannot expose `hostmem` to the guest. This settles
+  the "unconfirmed over MMIO" rows of the GPU.md board table.
+- Later: DRM native contexts need QEMU >= 11.0 (virglrenderer 1.3.0 is
+  already enough); a small virglrenderer patch could locate the render server
+  relative to the library and drop `RENDER_SERVER_EXEC_PATH`.
+
+## 3. 0.2.0: hosted musl toolchains for the userland (needed by OS `feat/musl-primary`)
 
 The freestanding `*-elf` compilers build the kernel and okcrt. A musl userland
 needs, per architecture, a GCC configured for `<arch>-linux-musl` against the
@@ -34,13 +105,13 @@ pinned musl 1.2.5 sysroot, plus binutils that can produce PIC shared objects.
   PPC secure-PLT runtime, LoongArch atomics.
 - Release as `systoolchain 0.2.0`; the `*-elf` family is unchanged.
 
-## 3. QEMU re-probes on 10.2.0
+## 4. QEMU re-probes on 10.2.0
 
 The LoongArch branch-to-NX probe recorded a recursive emulator fault on QEMU
 8.2.2 (Kernel `docs/VALIDATION.md`). Re-run the kernel architecture probes on the
 pinned 10.2.0 and record the result in the evidence repository.
 
-## 4. Later
+## 5. Later
 
 - macOS host release archives (source build is already supported).
 - Package `e2fsprogs 1.47.2` host tools alongside QEMU so the OS can drop its
