@@ -5,8 +5,8 @@ ObfuscationOS and ObfuscationKernel. The repository contains the complete build
 orchestration, verification, packaging, and release automation. All project-owned
 build logic is Lua executed by xmake; there are no project shell scripts.
 
-The current SysToolchain release is **0.1.0**; this tree builds **0.1.1**,
-which adds 3D virtio-gpu support to QEMU. It pins:
+The current SysToolchain release is **0.1.1**, which adds 3D virtio-gpu
+support to QEMU. It pins:
 
 - GCC 14.2.0
 - Binutils 2.42

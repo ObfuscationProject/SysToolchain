@@ -69,9 +69,10 @@ musl family below.
 
 Remaining to release:
 
-- Merge, then push the tag `v0.1.1`; the workflow already installs the new
-  build dependencies (`python3-yaml libegl-dev libgbm-dev libdrm-dev
-  libx11-dev libgtk-3-dev`).
+- Done 2026-12-19: merged as 96b0b95; the tag `v0.1.1` names it and the
+  release workflow published all ten `*.tar.xz` archives with their `.sha256`
+  files (the loongarch64 job's first attempt failed on a TLS error fetching
+  GCC sources and passed on rerun).
 - ObfuscationRepo: add `0.1.1` to the recipe (`add_versions("0.1.1",
   "v0.1.1")` in both source branches), take the expected `systoolchain=` value
   from `package:version_str()`, and for 0.1.1 also expect `epoxy=1.5.10`,
